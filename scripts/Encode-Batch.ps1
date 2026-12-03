@@ -374,8 +374,14 @@ param(
 
     # Ladder mode: a title where no variant passes is finished with its SOURCE instead (copied
     # into place, then audio, subtitles, move up, failed encodes deleted), rather than left
-    # for review. Off by default: review the failures first, then re-run with this.
+    # for review. Off by default: review the failures first, then re-run with this. It only acts
+    # once variants were scored: a title whose encodes fail outright needs -SourceOnly.
     [switch]$UseSourceFallback,
+
+    # Don't encode at all: finish every title with its source (copied into place, then audio,
+    # subtitles, move up), e.g. one ffmpeg can't encode. Titles finished by an earlier run are
+    # skipped as usual. Not for Dolby Vision 7 titles (they're skipped: run those without it).
+    [switch]$SourceOnly,
 
     # Only (re)write the reports: for each Dest folder where every title is finished, write its
     # _encode-batch_all.md / .csv from the titles' saved results (loose, or in its "encode logs.zip")
@@ -1443,6 +1449,7 @@ foreach ($v in $(if ($fixedMode) { $Variants } else { $Ladder })) {
 }
 if (-not $specs.Count) { throw 'No variants: -Ladder is empty.' }
 if (-not $fixedMode -and $SkipVmaf) { throw 'The ladder search needs VMAF scores. Use -Variants (fixed mode) with -SkipVmaf.' }
+if ($SourceOnly -and $fixedMode) { throw '-SourceOnly finishes titles with their source; it can''t be used with -Variants.' }
 
 # ---------------------------------------------------------------- preflight
 Write-Log "Encode-Batch $runId" 'Cyan'
@@ -2290,7 +2297,7 @@ function Test-BakedTitle($t) {
 }
 
 # -UseSourceFallback: finish a title that has no passing variant with its source instead.
-function Request-FinalizeSource($t, $rows) {
+function Request-FinalizeSource($t, $rows, [string]$Why = '-UseSourceFallback: no variant passed, so the source will be finished instead.') {
     $p81 = Get-WorkFile $t ' - p8.1.mkv'
     $bk = Get-WorkFile $t ' - baked.mkv'
     if ([IO.File]::Exists($bk)) { $p81 = $bk }   # baked: "the source" is the baked file (video only)
@@ -2307,7 +2314,7 @@ function Request-FinalizeSource($t, $rows) {
     [IO.File]::WriteAllText($t.FinalJson, ($doc | ConvertTo-Json -Depth 6), $script:Utf8)
     $t.FinalDoc = [pscustomobject]$doc
     $t.Finalize = 'pending'
-    Add-LogText $t.LogPath ("{0:yyyy-MM-dd HH:mm:ss}  -UseSourceFallback: no variant passed, so the source will be finished instead.`r`n" -f (Get-Date))
+    Add-LogText $t.LogPath ("{0:yyyy-MM-dd HH:mm:ss}  {1}`r`n" -f (Get-Date), $Why)
 }
 
 # Folder memory from a finished title's saved rows (results / final.json), by variant name.
@@ -2460,6 +2467,17 @@ function Get-NextPrepTitle([switch]$DoviOnly) {
                         continue
                     }
                 }
+            }
+            # -SourceOnly: straight to finishing with the source, no prep or encode.
+            if ($SourceOnly) {
+                if (-not $t.IsDerived -and -not $t.Info) { try { $t.Info = Get-SourceInfo $t.File } catch { } }
+                if ($t.IsDerived -or ($t.Info -and $t.Info.Dv -eq 'P7')) { Add-Skip $t '-SourceOnly: Dolby Vision 7 titles need their conversion; run this one without -SourceOnly' 'Skipped (-SourceOnly)'; continue }
+                if (-not $finishing) { Add-Skip $t '-SourceOnly: nothing to do with -NoAudio -KeepVariants' 'Skipped (-SourceOnly)'; continue }
+                [void][IO.Directory]::CreateDirectory($t.TitleDir)
+                Request-FinalizeSource $t @() '-SourceOnly: finished with its source, without encoding.'
+                $t.State = 'done'
+                Write-Log "SOURCE $($t.Rel): -SourceOnly, finishing with the source (no encode)" 'Cyan'
+                continue
             }
             # Search already finished on disk? Then skip, but let its pick seed the folder.
             $tried = @{}
