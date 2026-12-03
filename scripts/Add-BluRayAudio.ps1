@@ -104,7 +104,11 @@
          Movies:   "Name, Inc. (2001) [tmdbid-12345] - 2160p.imax" -> title
                    "Name, Inc. (2001) - 2160p [imax]", year 2001.
        The file title and the video track name are set to the title.
-       If the encoded MKV's audio already matches this plan, the title is skipped.
+       If the encoded MKV's audio already matches this plan, the title is skipped: the same
+       tracks (codec and channels), the default and commentary flags where the plan puts
+       them, and no subtitle tracks (this script's output never has any). A source copied
+       into place (Encode-Batch -UseSourceVideo) whose tracks happen to line up with the plan
+       still has the disc's flags and subtitles, so it's rebuilt.
     Sync: if the encoder moved the video's start time (e.g. the source video starts at
        0.5 s and the encode at 0), or dropped the source's first frames (sources that start
        mid-sequence, found by comparing frame counts), the picture is put back where it was
@@ -1489,7 +1493,23 @@ function Invoke-AudioRebuild([string]$SourceFile, [string]$DestFile) {
 
     # ------------------------------------------------ already done?
     if (-not $Force -and -not $destIsMp4 -and (($currentLayout -join '|') -eq ($plannedLayout -join '|'))) {
-        return New-Result 'Skipped' "already has the planned audio ($trackLabel)"
+        # The same tracks isn't enough on its own: a file this script made also has the plan's
+        # default and commentary flags, and no subtitle tracks (they go to .srt files). A source
+        # copied into place (e.g. Encode-Batch -UseSourceVideo) can line up track for track and
+        # still have neither. (Names aren't compared: they've changed over time, and a renamed
+        # track isn't worth rebuilding a finished file for.)
+        $destAudio = @($destAll | Where-Object { $_.codec_type -eq 'audio' })
+        $notYet = [Collections.Generic.List[string]]::new()
+        if (@($destAll | Where-Object { $_.codec_type -eq 'subtitle' }).Count) { $notYet.Add('it still has subtitle tracks') }
+        for ($i = 0; $i -lt [Math]::Min($destAudio.Count, $outputs.Count); $i++) {
+            $disp = Get-Field $destAudio[$i] 'disposition'
+            $isDef = (ConvertTo-Number (Get-Field $disp 'default')) -eq 1
+            $isCom = (ConvertTo-Number (Get-Field $disp 'comment')) -eq 1
+            if ($isDef -ne [bool]$outputs[$i].IsDefault) { $notYet.Add("a:$i is$(if (-not $isDef) { "n't" }) flagged default") }
+            if ($isCom -ne [bool]$outputs[$i].IsCommentary) { $notYet.Add("a:$i is$(if (-not $isCom) { "n't" }) flagged commentary") }
+        }
+        if (-not $notYet.Count) { return New-Result 'Skipped' "already has the planned audio ($trackLabel)" }
+        Write-Host "Same tracks as planned, but not made by this script ($($notYet -join '; ')): rebuilding."
     }
 
     # ------------------------------------------------ build the commands
