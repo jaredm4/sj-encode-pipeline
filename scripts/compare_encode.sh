@@ -726,14 +726,20 @@ score_pair() {
 
   # ---- GPU decoding plan: the same crop / scale, done by NVDEC and scale_cuda ----
   # GPUDEC: 0 = both decoded on the CPU, 1 = both on the GPU, 2 = the encode on the GPU and
-  # the original on the CPU (a VC-1 original: after a seek, the GPU's VC-1 decoder sometimes
-  # starts a frame off, differently from point to point, so the alignment checks disagree;
-  # the CPU decoder is consistent). CUDA_DECODE=1 set explicitly forces 1 for VC-1 too.
+  # the original on the CPU. 2 is used for:
+  #   - a VC-1 original: after a seek, the GPU's VC-1 decoder sometimes starts a frame off,
+  #     differently from point to point, so the alignment checks disagree;
+  #   - an MPEG-2 original: the GPU decoder's crop lands a few lines off (MPEG-2 1080p is coded
+  #     as 1088 lines), so a cropped encode scores ~50 against it instead of ~96.
+  # The CPU decoder is right in both cases. CUDA_DECODE=1 set explicitly forces 1 for these too.
   GPUDEC=0; DGPU_SCALE=""; GPUDEC_WHY=""
   if [ "$VMAF_CUDA" = "1" ] && [ "$CUDA_DECODE" = "1" ]; then
     GPUDEC=1
-    if [ -z "$CUDA_DECODE_SET" ] && [ "$(vcodec_of "$ORIG")" = "vc1" ]; then
-      GPUDEC=2; GPUDEC_WHY="the original is VC-1 (the GPU decoder seeks inconsistently in VC-1)"
+    if [ -z "$CUDA_DECODE_SET" ]; then
+      case "$(vcodec_of "$ORIG")" in
+        vc1)        GPUDEC=2; GPUDEC_WHY="the original is VC-1 (the GPU decoder seeks inconsistently in VC-1)" ;;
+        mpeg2video) GPUDEC=2; GPUDEC_WHY="the original is MPEG-2 (the GPU decoder crops it a few lines off)" ;;
+      esac
     fi
     DGPU=(-hwaccel cuda -hwaccel_output_format cuda); RGPU=(-hwaccel cuda -hwaccel_output_format cuda)
     case "$DSCALE" in
