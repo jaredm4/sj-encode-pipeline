@@ -233,6 +233,19 @@ dur() {
     gsub(",", "", $2); split($2, t, ":"); printf "%d", t[1]*3600 + t[2]*60 + t[3]; exit }'
 }
 
+# vdur <file>: the first video stream's duration in whole seconds, from its DURATION tag (which
+# mkvmerge, MakeMKV and ffmpeg write per track); the container's duration (dur) when there's
+# none. Not the container's: a disc's audio often runs a few seconds past the video, so a
+# source with audio is "longer" than its video-only encode by that much.
+vdur() {
+  local d
+  d=$("$FFMPEG" -hide_banner -i "$1" 2>&1 | awk '
+    /^ *Stream #/ { invid = ($0 ~ /Video:/ && !seen); if (invid) seen = 1; next }
+    invid && /^ *DURATION[^:]*: *[0-9]+:[0-9]+:[0-9.]+/ {
+      sub(/^[^:]*: */, ""); split($0, t, ":"); printf "%d", t[1]*3600 + t[2]*60 + t[3]; exit }')
+  if [ -n "$d" ] && [ "$d" -gt 0 ] 2>/dev/null; then echo "$d"; else dur "$1"; fi
+}
+
 size_of() { "$FFMPEG" -hide_banner -i "$1" 2>&1 | grep -m1 'Video:' | grep -oE '[0-9]{3,5}x[0-9]{3,5}' | head -1; }
 vcodec_of() { "$FFMPEG" -hide_banner -i "$1" 2>&1 | grep -m1 'Video:' | sed -E 's/.*Video: ([a-z0-9]+).*/\1/'; }
 
@@ -634,7 +647,8 @@ score_pair() {
   mkdir -p "$WORK"
   rm -f "$WORK"/clip_*.json "$WORK/errors.log" "$WORK/.cuda_fallbacks" "$WORK/.gpudec_fallbacks"
 
-  DO=$(dur "$ORIG"); DE=$(dur "$ENC")
+  # Video streams' lengths (see vdur): what's scored, and what has to match.
+  DO=$(vdur "$ORIG"); DE=$(vdur "$ENC")
   if [ -z "$DO" ] || [ -z "$DE" ] || [ "$DO" -le 0 ] || [ "$DE" -le 0 ]; then
     echo "could not read durations (original='$DO' encode='$DE')"
     summary_row "$ORIG" "-" "FAILED" "-" "-"

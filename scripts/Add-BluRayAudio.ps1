@@ -956,11 +956,18 @@ function Invoke-AudioRebuild([string]$SourceFile, [string]$DestFile) {
     }
 
     # ------------------------------------------------ check the pair
+    # The video tracks' lengths, not the files': a disc's audio (or a commentary) often runs a
+    # few seconds past the video, which makes the source file longer than its video-only encode.
+    # (The file's length when a track has none.)
     $srcFormat = Get-Format $SourceFile
-    $vLen = ConvertTo-Number (Get-Field $destFormat 'duration')
-    $sLen = ConvertTo-Number (Get-Field $srcFormat 'duration')
+    $vLen = 0.0; if ($destVideo.Count) { $vLen = Get-StreamSeconds $destVideo[0] }
+    if ($vLen -le 0) { $vLen = ConvertTo-Number (Get-Field $destFormat 'duration') }
+    $sLen = 0.0
+    $sv = @(Get-Streams $SourceFile | Where-Object { $_.codec_type -eq 'video' })
+    if ($sv.Count) { $sLen = Get-StreamSeconds $sv[0] }
+    if ($sLen -le 0) { $sLen = ConvertTo-Number (Get-Field $srcFormat 'duration') }
     if ($vLen -gt 0 -and $sLen -gt 0 -and [Math]::Abs($vLen - $sLen) -gt 2) {
-        throw ("Length mismatch: encoded file is {0}, source MKV is {1}. Is this the right pair?" -f (Format-Duration $vLen), (Format-Duration $sLen))
+        throw ("Length mismatch: the encode's video is {0}, the source's {1}. Is this the right pair?" -f (Format-Duration $vLen), (Format-Duration $sLen))
     }
 
     $srcStreams = Get-Streams $SourceFile
@@ -1700,10 +1707,12 @@ function Invoke-AudioRebuild([string]$SourceFile, [string]$DestFile) {
         $problems.Add('a:0 is not flagged as the default track')
     }
 
-    # Whole file compared with the original: catches a remux that was cut short.
-    $oLen = ConvertTo-Number (Get-Field (Get-Format $partialFile) 'duration')
+    # Video compared with the original's: catches a remux that was cut short. (The video, not the
+    # file: the remux now has the source's audio, which can run a few seconds past the video.)
+    $oLen = 0.0; if ($outVideo.Count) { $oLen = Get-StreamSeconds $outVideo[0] }
+    if ($oLen -le 0) { $oLen = ConvertTo-Number (Get-Field (Get-Format $partialFile) 'duration') }
     if ($vLen -gt 0 -and [Math]::Abs($vLen - $oLen) -gt 2) {
-        $problems.Add(("the remux is {0} but the original is {1}" -f (Format-Duration $oLen), (Format-Duration $vLen)))
+        $problems.Add(("the remux's video is {0} but the original's is {1}" -f (Format-Duration $oLen), (Format-Duration $vLen)))
     }
     # Sync: each audio track's start relative to the video must match the source's.
     $outVideoStart = 0.0
