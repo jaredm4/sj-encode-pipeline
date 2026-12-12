@@ -23,7 +23,7 @@
           <name>.audio.log             Add-BluRayAudio's own log (every detail of the audio step)
           <name>.subtitles.log         Convert-Subtitles' own log (tracks, OCR, which track is which)
           <name>.crop.json             CropDetect's result (delete it to redo the crop)
-          <name>.scan.json             progressive, telecined or interlaced (see "Interlaced and
+          <name>.scan.json             progressive, telecined, pulled down or interlaced (see "Interlaced and
                                        telecined sources"; edit it to override)
           <name>.results.json          machine-readable variant results
           <name>.final.json            what was kept, and the finishing progress
@@ -213,7 +213,8 @@
 
     Interlaced and telecined sources (DVDs, 1080i discs; not checked for UHD, HDR, HEVC or AV1):
     prep samples the picture with ffmpeg's idet filter (8 points, 300 frames each) and saves the
-    verdict in "<name>.scan.json". Encoded as stored, such a picture keeps two fields woven into
+    verdict in "<name>.scan.json" (a close call stays progressive, with a warning in the log to
+    check it by eye). Encoded as stored, such a picture keeps two fields woven into
     every frame, which shows as combing on movement (the encode is marked progressive, so players
     don't deinterlace it), and VMAF can't see it (the source has the same woven frames). So it's
     first made progressive, near-losslessly (NVEncC CQP 12, video only) as "<name> -
@@ -221,12 +222,15 @@
       - Telecine (film spread over 29.97 interlaced frames, 3:2 pulldown): inverse telecine back
         to the film's 23.976 frames (--vpp-afs preset=24fps). Nothing is lost, and the encode is
         smaller (a fifth fewer frames, none combed).
+      - Pulldown (23.976 progressive frames with every 5th repeated whole to fill 29.97, common for
+        CG and animation): not combed, but it judders and wastes a frame in 5, so the repeats are
+        dropped (--vpp-decimate cycle=5), leaving the 23.976 frames.
       - Interlaced (every field its own moment: video cameras, some TV and concert discs):
         deinterlaced to one frame per field (--vpp-yadif mode=bob): 59.94 or 50 fps.
     A soft-pulldown DVD (flagged to repeat fields, which most film DVDs are) decodes to whole film
     frames already and reads as progressive. The audio and subtitles still come from the source:
     Add-BluRayAudio syncs them across the change of frame rate. To override the verdict, edit
-    Type (Progressive, Telecine, Interlaced) or FieldOrder (tff, bff) in the scan.json, and delete
+    Type (Progressive, Telecine, Pulldown, Interlaced) or FieldOrder (tff, bff) in the scan.json, and delete
     the progressive copy (and the variants) to have them made again. -UseSourceFallback and
     -UseSourceVideo finish such a title with its untouched source (still interlaced, and marked
     so: players deinterlace it).
@@ -1002,12 +1006,15 @@ $PrepBody = {
         # interlaced, and the encode is marked progressive). So such a title is first made
         # progressive, once ("<name> - progressive.mkv", video only, near-lossless), and the ladder
         # encodes from and is scored against that; the audio and subtitles still come from the source.
+        # Pulled-down titles aren't combed, but carry a repeated frame in every 5: same treatment.
         #   Telecine   (film at 23.976 spread over 29.97 interlaced frames, 3:2): inverse telecine
         #              back to the film frames, 23.976 (NVEncC --vpp-afs preset=24fps)
+        #   Pulldown   (23.976 progressive frames, every 5th repeated whole to make 29.97: CG and
+        #              animation): the repeats dropped, 23.976 (NVEncC --vpp-decimate cycle=5)
         #   Interlaced (every field a moment of its own: video cameras, some TV): deinterlaced to one
         #              frame per field, 59.94 / 50 (NVEncC --vpp-yadif mode=bob)
         # The check (Get-ScanType) is cached as "<name>.scan.json": edit its Type (Progressive,
-        # Telecine, Interlaced) or FieldOrder (tff, bff) to override it, and delete the
+        # Telecine, Pulldown, Interlaced) or FieldOrder (tff, bff) to override it, and delete the
         # progressive file to have it made again. UHD, HDR, HEVC and AV1 sources are never interlaced.
         if ($Cfg.Info.Dv -ne 'P7' -and -not $Cfg.Info.Hdr -and [int]$Cfg.Info.Height -le 1088 -and @('hevc', 'av1') -notcontains [string]$Cfg.Info.Codec) {
             $scanFile = Join-Path $titleDir "$base.scan.json"
@@ -1022,9 +1029,12 @@ $PrepBody = {
             }
             $scanType = [string]$scan.Type
             $fieldOrder = [string]$scan.FieldOrder
-            if (@('Progressive', 'Telecine', 'Interlaced') -notcontains $scanType) { return (Done 'Failed' "$scanFile has Type '$scanType'; it must be Progressive, Telecine or Interlaced.") }
+            if (@('Progressive', 'Telecine', 'Pulldown', 'Interlaced') -notcontains $scanType) { return (Done 'Failed' "$scanFile has Type '$scanType'; it must be Progressive, Telecine, Pulldown or Interlaced.") }
             if (@('tff', 'bff') -notcontains $fieldOrder) { return (Done 'Failed' "$scanFile has FieldOrder '$fieldOrder'; it must be tff or bff.") }
-            Write-Log ("Scan type: {0}{1} ({2})" -f $scanType, $(if ($scanType -ne 'Progressive') { ", $fieldOrder first" } else { '' }), $(if ($scan.PSObject.Properties['Detail']) { $scan.Detail } else { 'set by hand' }))
+            Write-Log ("Scan type: {0}{1} ({2})" -f $scanType, $(if ($scanType -eq 'Telecine' -or $scanType -eq 'Interlaced') { ", $fieldOrder first" } else { '' }), $(if ($scan.PSObject.Properties['Detail']) { $scan.Detail } else { 'set by hand' }))
+            if ($scanType -eq 'Progressive' -and $scan.PSObject.Properties['Close'] -and $scan.Close) {
+                Write-Log "  WARNING: a close call: some of the samples look telecined, pulled down or interlaced, too few to act on. Step through a pan in the source (mpv: . key): a repeated frame in every 5, or combing, means it isn't progressive; set Type in $scanFile and run it again."
+            }
             if ($scanType -ne 'Progressive') {
                 [void][IO.Directory]::CreateDirectory($workDir)
                 $progFile = Get-WorkFile ' - progressive.mkv'
@@ -1037,14 +1047,23 @@ $PrepBody = {
                     if ($free - 3 * $srcGB -lt 10) { return (Done 'Failed' ("not enough space to make the progressive copy (about {0} GB needed, {1} GB free in {2})." -f (3 * $srcGB), $free, $workDir)) }
                     $partial = Join-Path $workDir "$base - progressive.partial.mkv"
                     if ([IO.File]::Exists($partial)) { Remove-Item -LiteralPath $partial -Force }
-                    $filter = $(if ($scanType -eq 'Telecine') { @('--vpp-afs', 'preset=24fps') } else { @('--vpp-yadif', 'mode=bob') })
+                    $filter = switch ($scanType) {
+                        'Telecine' { @('--interlace', $fieldOrder, '--vpp-afs', 'preset=24fps') }
+                        'Pulldown' { @('--vpp-decimate', 'cycle=5') }
+                        default    { @('--interlace', $fieldOrder, '--vpp-yadif', 'mode=bob') }
+                    }
                     $dec = $(if ($Cfg.PSObject.Properties['Decoder'] -and $Cfg.Decoder) { [string]$Cfg.Decoder } else { 'avsw' })
-                    $a = @("--$dec", '--device', '0', '-i', $workSrc, '--interlace', $fieldOrder) + $filter
+                    $a = @("--$dec", '--device', '0', '-i', $workSrc) + $filter
                     $a += @('--video-metadata', 'clear', '--metadata', 'clear', '--chapter-copy', '-c', 'hevc', '--profile', 'main10', '--output-depth', '10',
                             '--cqp', '12', '--preset', 'P7', '--colormatrix', 'auto', '--transfer', 'auto', '--colorprim', 'auto', '--chromaloc', 'auto', '--colorrange', 'auto',
                             '--avsync', 'cfr', '-o', $partial)
-                    Step $(if ($scanType -eq 'Telecine') { 'inverse telecine' } else { 'deinterlacing' })
-                    Write-Log ("Making the progressive copy ({0}): {1}" -f $(if ($scanType -eq 'Telecine') { 'inverse telecine to the film frames' } else { 'deinterlaced, one frame per field' }), $progFile)
+                    $what = switch ($scanType) {
+                        'Telecine' { 'inverse telecine to the film frames' }
+                        'Pulldown' { 'the repeated frames dropped' }
+                        default    { 'deinterlaced, one frame per field' }
+                    }
+                    Step $(switch ($scanType) { 'Telecine' { 'inverse telecine' } 'Pulldown' { 'dropping repeated frames' } default { 'deinterlacing' } })
+                    Write-Log ("Making the progressive copy ({0}): {1}" -f $what, $progFile)
                     $p0 = Get-Date
                     $r = Invoke-Logged -Exe ([string]$Cfg.NVEncC) -ArgList $a -TempDir $tmp -StatusBase $status
                     if ($r.ExitCode -ne 0 -or -not [IO.File]::Exists($partial) -or (Get-Item -LiteralPath $partial).Length -eq 0) {
@@ -1085,6 +1104,10 @@ $PrepBody = {
                     [IO.File]::WriteAllText($scanFile, ($scan | ConvertTo-Json -Compress), $script:Utf8)
                 }
                 Write-Log "  Progressive copy: $($scan.Fps) fps"
+                # Inverse telecine and dropping the repeats both leave the film's 23.976 frames.
+                if (($scanType -eq 'Telecine' -or $scanType -eq 'Pulldown') -and @('24000/1001', '24/1') -notcontains [string]$scan.Fps) {
+                    return (Done 'Failed' ("the progressive copy runs at {0} fps, not the film's 23.976: NVEncC didn't remove a frame in 5. Check {1} and the Type in {2}; delete the copy to have it made again." -f $scan.Fps, $progFile, $scanFile))
+                }
                 $progFps = [string]$scan.Fps
                 $workSrc = $progFile
             }
@@ -1889,7 +1912,7 @@ function Test-ProgressiveCopy($t) {
     if ($t.IsDerived) { return $false }
     $sf = Join-Path $t.TitleDir "$($t.Base).scan.json"
     if (-not [IO.File]::Exists($sf)) { return $false }
-    try { return (@('Telecine', 'Interlaced') -contains [string]([IO.File]::ReadAllText($sf) | ConvertFrom-Json).Type) } catch { return $false }
+    try { return (@('Telecine', 'Pulldown', 'Interlaced') -contains [string]([IO.File]::ReadAllText($sf) | ConvertFrom-Json).Type) } catch { return $false }
 }
 
 # The original's video stream size (GB of 10^9 bytes, see Get-SourceVideoGB), to measure the

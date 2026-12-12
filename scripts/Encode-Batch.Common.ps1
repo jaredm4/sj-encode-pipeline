@@ -536,17 +536,25 @@ function Get-SourceInfo {
     }
 }
 
-# Whether a video is progressive, telecined (film frames spread over interlaced fields, 3:2) or
-# interlaced (every field its own moment), from ffmpeg's idet filter at -Samples points across it
-# (-Frames frames each). Each run of 30 frames counts as:
-#   telecine     repeated fields (a field shown twice) at the same 2 of every 5 frames: 3:2 pulldown
+# Whether a video is progressive, telecined (film frames spread over interlaced fields, 3:2),
+# pulled down (progressive film frames with every 5th frame repeated whole, e.g. CG or animation
+# made at 23.976 and put on a 29.97 disc) or interlaced (every field its own moment), from ffmpeg's
+# idet and signalstats filters at -Samples points across it (-Frames frames each). Each run of
+# 30 frames (6 cycles of 5) counts as:
+#   telecine     a field shown twice (idet's repeated fields) at the same 2 of every 5 frames, in
+#                frames idet mostly sees as interlaced: 3:2 pulldown
+#   pulldown     frames mostly progressive, and in the cycles with movement, the same 1 of every
+#                5 frames (nearly) unchanged from the one before (signalstats YDIF at most half
+#                the cycle's median), in all but one of them (and at least 4)
 #   interlaced   most frames interlaced and (almost) no repeated fields
 #   progressive  most frames progressive
 #   (neither: too still or too dark to tell; not counted)
-# Progressive unless the telecine and interlaced runs are at least 3 and 10% of those counted;
-# then whichever has more. The field order is the one idet sees more of (the picture, not the
-# stream's flag, which DVDs often get wrong). A source whose decoder already outputs whole frames
-# (a soft-pulldown DVD, flagged to repeat fields rather than storing them) reads as progressive.
+# Progressive unless the telecine, pulldown and interlaced runs are at least 3 and a quarter of
+# those counted; then whichever of the three has the most. Between a tenth and a quarter it's
+# still Progressive, but Close is set (logged as a warning: check it by eye). The field order is
+# the one idet sees more of (the picture, not the stream's flag, which DVDs often get wrong). A
+# source whose decoder already outputs whole frames (a soft-pulldown DVD, flagged to repeat fields
+# rather than storing them) reads as progressive.
 function Get-ScanType {
     param([Parameter(Mandatory)][string]$Path, [double]$Duration = 0, [int]$Samples = 8, [int]$Frames = 300)
     $inv = [Globalization.CultureInfo]::InvariantCulture
@@ -554,42 +562,59 @@ function Get-ScanType {
     if ($Duration -gt 60 -and $Samples -gt 1) {
         for ($i = 0; $i -lt $Samples; $i++) { $starts += ($Duration * (0.1 + 0.8 * $i / ($Samples - 1))).ToString('0.###', $inv) }
     } else { $starts = @('0') }
-    $tele = 0; $video = 0; $prog = 0; $tff = 0; $bff = 0
+    $tele = 0; $pull = 0; $video = 0; $prog = 0; $tff = 0; $bff = 0
+    $vf = 'idet,signalstats,metadata=mode=print:key=lavfi.idet.single.current_frame,metadata=mode=print:key=lavfi.idet.repeated.current_frame,metadata=mode=print:key=lavfi.signalstats.YDIF'
     $eap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
     foreach ($ss in $starts) {
         $ffArgs = @('-hide_banner', '-nostats', '-nostdin', '-loglevel', 'info', '-ss', $ss, '-i', $Path, '-map', '0:v:0', '-frames:v', "$Frames",
-                    '-vf', 'idet,metadata=mode=print', '-an', '-sn', '-f', 'null', '-')
+                    '-vf', $vf, '-an', '-sn', '-f', 'null', '-')
         $lines = & ffmpeg @ffArgs 2>&1 | ForEach-Object { "$_" }
         $lab = New-Object System.Collections.Generic.List[string]
         $rep = New-Object System.Collections.Generic.List[string]
+        $ydif = New-Object System.Collections.Generic.List[double]
         foreach ($l in $lines) {
             if ($l -match 'lavfi\.idet\.(single|repeated)\.current_frame=(\w+)') {
                 if ($Matches[1] -eq 'single') { $lab.Add($Matches[2]) } else { $rep.Add($Matches[2]) }
+            } elseif ($l -match 'lavfi\.signalstats\.YDIF=([-+\d.eE]+)') {
+                $v = 0.0; [void][double]::TryParse($Matches[1], [Globalization.NumberStyles]::Float, $inv, [ref]$v); $ydif.Add($v)
             }
         }
-        $n = [Math]::Min($lab.Count, $rep.Count)
+        $n = [Math]::Min($lab.Count, [Math]::Min($rep.Count, $ydif.Count))
         for ($k = 0; $k -lt $n; $k++) { if ($lab[$k] -eq 'tff') { $tff++ } elseif ($lab[$k] -eq 'bff') { $bff++ } }
         for ($c = 0; $c + 30 -le $n; $c += 30) {
-            $il = 0; $pr = 0; $ph = @(0, 0, 0, 0, 0)
+            $il = 0; $pr = 0; $ph = @(0, 0, 0, 0, 0); $low = @(0, 0, 0, 0, 0); $moving = 0
             for ($k = 0; $k -lt 30; $k++) {
                 $x = $lab[$c + $k]
                 if ($x -eq 'tff' -or $x -eq 'bff') { $il++ } elseif ($x -eq 'progressive') { $pr++ }
                 if ($rep[$c + $k] -eq 'top' -or $rep[$c + $k] -eq 'bottom') { $ph[$k % 5]++ }
             }
+            for ($q = 0; $q -lt 30; $q += 5) {
+                $cyc = @(0..4 | ForEach-Object { $ydif[$c + $q + $_] })
+                $sorted = @($cyc | Sort-Object)
+                if ($sorted[4] -lt 0.1) { continue }   # (nearly) no movement: says nothing
+                $moving++
+                for ($k = 0; $k -lt 5; $k++) { if ($cyc[$k] -le 0.5 * $sorted[2]) { $low[$k]++ } }
+            }
             $r = ($ph | Measure-Object -Sum).Sum
             $top2 = (@($ph | Sort-Object -Descending) | Select-Object -First 2 | Measure-Object -Sum).Sum
-            if ($r -ge 4 -and $top2 -ge 0.8 * $r) { $tele++ }
+            $bestLow = ($low | Measure-Object -Maximum).Maximum
+            if ($il -ge 9 -and $r -ge 4 -and $top2 -ge 0.8 * $r) { $tele++ }
+            elseif ($il -lt 9 -and $moving -ge 4 -and $bestLow -ge 4 -and $bestLow -ge $moving - 1) { $pull++ }
             elseif ($il -ge 15 -and $r -le 2) { $video++ }
             elseif ($pr -ge 15) { $prog++ }
         }
     }
     $ErrorActionPreference = $eap
-    $counted = $tele + $video + $prog
-    $type = 'Progressive'
-    if ($tele + $video -ge 3 -and $tele + $video -ge 0.1 * $counted) { $type = $(if ($video -gt $tele) { 'Interlaced' } else { 'Telecine' }) }
+    $counted = $tele + $pull + $video + $prog
+    $other = $tele + $pull + $video
+    $type = 'Progressive'; $close = $false
+    if ($other -ge 3 -and $other -ge 0.25 * $counted) {
+        if ($pull -ge $tele -and $pull -ge $video) { $type = 'Pulldown' } elseif ($video -gt $tele) { $type = 'Interlaced' } else { $type = 'Telecine' }
+    } elseif ($other -ge 3 -and $other -ge 0.1 * $counted) { $close = $true }
     [pscustomobject][ordered]@{
         Type       = $type
         FieldOrder = $(if ($bff -gt $tff) { 'bff' } else { 'tff' })
-        Detail     = ('idet, {0} samples: {1} telecine, {2} interlaced, {3} progressive runs of 30 frames; fields {4} tff / {5} bff' -f $starts.Count, $tele, $video, $prog, $tff, $bff)
+        Close      = $close
+        Detail     = ('idet + signalstats, {0} samples: {1} telecine, {2} pulldown, {3} interlaced, {4} progressive runs of 30 frames; fields {5} tff / {6} bff' -f $starts.Count, $tele, $pull, $video, $prog, $tff, $bff)
     }
 }
