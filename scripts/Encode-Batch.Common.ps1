@@ -482,6 +482,14 @@ function Get-SourceInfo {
     $trc = ''; if ($s.PSObject.Properties['color_transfer']) { $trc = [string]$s.color_transfer }
     $fps = '24000/1001'; if ($s.PSObject.Properties['r_frame_rate'] -and $s.r_frame_rate -match '^\d+/\d+$') { $fps = $s.r_frame_rate }
     $hdr = ($trc -eq 'smpte2084' -or $trc -eq 'arib-std-b67')
+    # Pixel shape (sample aspect ratio), when the pixels aren't square: a DVD's 720x480 is shown
+    # at 4:3 or 16:9. ffprobe takes it from the container (an MKV's display size) before the
+    # stream, which for some sources (field-coded H.264) is the only place it's written; passed
+    # to NVEncC as --sar, since the encode won't carry it otherwise. '' = square.
+    $sar = ''
+    if ($s.PSObject.Properties['sample_aspect_ratio'] -and [string]$s.sample_aspect_ratio -match '^(\d+):(\d+)$' -and [int]$Matches[1] -gt 0 -and [int]$Matches[2] -gt 0 -and $Matches[1] -ne $Matches[2]) {
+        $sar = '{0}:{1}' -f [int]$Matches[1], [int]$Matches[2]
+    }
 
     # HDR only: read the static metadata and whether HDR10+ is present, the way FastFlix does,
     # so NVEncC gets explicit values instead of relying on "auto"/"copy".
@@ -524,6 +532,7 @@ function Get-SourceInfo {
         Width     = [int]$s.width
         Height    = [int]$s.height
         Fps       = $fps
+        Sar       = $sar
         Duration  = $dur
         Transfer  = $trc
         Hdr       = $hdr

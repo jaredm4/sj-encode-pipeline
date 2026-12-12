@@ -1054,6 +1054,7 @@ $PrepBody = {
                     }
                     $dec = $(if ($Cfg.PSObject.Properties['Decoder'] -and $Cfg.Decoder) { [string]$Cfg.Decoder } else { 'avsw' })
                     $a = @("--$dec", '--device', '0', '-i', $workSrc) + $filter
+                    if ($Cfg.Info.PSObject.Properties['Sar'] -and $Cfg.Info.Sar) { $a += @('--sar', [string]$Cfg.Info.Sar) }
                     $a += @('--video-metadata', 'clear', '--metadata', 'clear', '--chapter-copy', '-c', 'hevc', '--profile', 'main10', '--output-depth', '10',
                             '--cqp', '12', '--preset', 'P7', '--colormatrix', 'auto', '--transfer', 'auto', '--colorprim', 'auto', '--chromaloc', 'auto', '--colorrange', 'auto',
                             '--avsync', 'cfr', '-o', $partial)

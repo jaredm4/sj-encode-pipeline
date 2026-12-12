@@ -14,6 +14,7 @@
       --video-metadata clear --metadata clear --chapter-copy -c hevc
       <EncoderArgs> (e.g. --cqp 24 --aq --aq-strength 8)
       --bref-mode middle --preset P7 --tier main --level 5.1 --chromaloc auto --colorrange auto
+      --sar <source's>: only when its pixels aren't square (an anamorphic DVD)
       HDR source: its color options, --master-display and --max-cll (when it has them),
                   --dhdr10-info copy (HDR10+); otherwise --colormatrix/--transfer/--colorprim auto
       -DolbyVision: --dolby-vision-rpu copy --dolby-vision-profile copy (+ crop=true when cropped)
@@ -153,6 +154,8 @@ function Invoke-Encode {
     $a += @('--video-metadata', 'clear', '--metadata', 'clear', '--chapter-copy', '-c', 'hevc')
     $a += @($EncoderArgs)
     $a += @('--bref-mode', 'middle', '--preset', 'P7', '--tier', 'main', '--level', '5.1', '--chromaloc', 'auto', '--colorrange', 'auto')
+    # Non-square pixels (an anamorphic DVD): the source's pixel shape, or the encode plays squashed.
+    if ($info.PSObject.Properties['Sar'] -and $info.Sar) { $a += @('--sar', [string]$info.Sar) }
     # Only pass the HDR / HDR10+ / Dolby Vision options a source actually has (FastFlix
     # always adds the "copy" ones). Their avhw implementation re-orders frames by
     # timestamp to match the metadata, so there's no reason to involve it otherwise.
