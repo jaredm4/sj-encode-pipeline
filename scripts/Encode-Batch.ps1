@@ -1200,7 +1200,7 @@ $VmafBody = {
             # The reference's frame rate: the source's, or a progressive copy's (prep measured it).
             $vmafFps = $(if ($Cfg.PSObject.Properties['Fps'] -and $Cfg.Fps) { [string]$Cfg.Fps } else { [string]$Cfg.Info.Fps })
             $body = "cd /tmp && WORK={0} REF_CROP={1} FPS={2} {3} --full {4} {5}; rc=`$?; rm -rf {0}; exit `$rc" -f `
-                (ConvertTo-BashQuoted $workW), (ConvertTo-BashQuoted $vmafFps),
+                (ConvertTo-BashQuoted $workW), (ConvertTo-BashQuoted $refCrop), (ConvertTo-BashQuoted $vmafFps),
                 $wsl.CompareEncodeCmd, (ConvertTo-BashQuoted $srcW), (ConvertTo-BashQuoted $encW)
             $r = Invoke-Wsl -Wsl $wsl -TempDir $tmp -NeedPaths @($srcW, $encW) -StatusBase $status -Body $body
             $lines = $r.Lines
