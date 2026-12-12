@@ -89,6 +89,7 @@ Netflix says a score difference of 6 is noticeable by your eyes. So I landed on 
 ### Compatibility
 1. Audio is re-organized so an AC3 5.1 track is always available and is the default (unless the masters are \<6 channels). Stereo-only masters will get either AC3 2.0 or AAC depending on if they are Dolby or other (DTS, LPCM, etc). See the audio matrix in the Audio section below for what happens to each kind of track.
 1. Dolby Vision profile 7.6 are converted or baked to profile 8.1 depending on if they are MEL or either FEL.
+1. Interlaced and telecined sources (DVDs, 1080i discs) are made progressive first: telecined film is inverse-telecined back to its 23.976 fps frames, and true interlaced video is deinterlaced to one frame per field (59.94/50 fps). Otherwise the encode would show combing on every movement, and VMAF wouldn't notice (the source has the same woven fields). Detected with ffmpeg's `idet`; the verdict is saved per title in `<name>.scan.json`, where you can override it.
 1. Jellyfin support. This primarily means file naming is expected to match what they want, but also the generated subtitles are external files. It'll use the filenames you feed into it, but subtitles will has suffixes based on what Jellyfin expects.
 
 ### Audio
@@ -253,6 +254,12 @@ Some choices look odd until you've hit the problem they solve:
   frame 0, and scores drifting files in parts.
 - **Frame rates.** A DVD with soft pulldown is labelled 29.97 fps but holds 23.976 fps of
   frames. The real rate is measured (packet count / duration) rather than read from a label.
+- **Interlacing.** Encoding interlaced video as progressive keeps both fields woven into each
+  frame, so every movement shows combing, and nothing downstream flags it: players only
+  deinterlace video marked interlaced, and VMAF compares against the same woven frames. So an
+  interlaced or telecined title is first made progressive (a near-lossless copy), and the ladder
+  encodes from and is scored against that copy. A field-coded source also counts its frames in
+  fields (twice the decoder's frames), which the audio step allows for.
 - **Dialogue normalization.** An AC-3 track tells the player how loud its dialogue is, and the
   player turns it down to match. ffmpeg writes "no adjustment" (-31 dB) by default, so a newly
   encoded track plays several dB louder than the disc's own tracks. Add-BluRayAudio copies the

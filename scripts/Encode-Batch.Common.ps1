@@ -535,3 +535,61 @@ function Get-SourceInfo {
         DvDetail  = "ffprobe=$ffClass mediainfo=$(if ($null -eq $miClass) { 'n/a' } else { $miClass }) $miText".Trim()
     }
 }
+
+# Whether a video is progressive, telecined (film frames spread over interlaced fields, 3:2) or
+# interlaced (every field its own moment), from ffmpeg's idet filter at -Samples points across it
+# (-Frames frames each). Each run of 30 frames counts as:
+#   telecine     repeated fields (a field shown twice) at the same 2 of every 5 frames: 3:2 pulldown
+#   interlaced   most frames interlaced and (almost) no repeated fields
+#   progressive  most frames progressive
+#   (neither: too still or too dark to tell; not counted)
+# Progressive unless the telecine and interlaced runs are at least 3 and 10% of those counted;
+# then whichever has more. The field order is the one idet sees more of (the picture, not the
+# stream's flag, which DVDs often get wrong). A source whose decoder already outputs whole frames
+# (a soft-pulldown DVD, flagged to repeat fields rather than storing them) reads as progressive.
+function Get-ScanType {
+    param([Parameter(Mandatory)][string]$Path, [double]$Duration = 0, [int]$Samples = 8, [int]$Frames = 300)
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $starts = @()
+    if ($Duration -gt 60 -and $Samples -gt 1) {
+        for ($i = 0; $i -lt $Samples; $i++) { $starts += ($Duration * (0.1 + 0.8 * $i / ($Samples - 1))).ToString('0.###', $inv) }
+    } else { $starts = @('0') }
+    $tele = 0; $video = 0; $prog = 0; $tff = 0; $bff = 0
+    $eap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    foreach ($ss in $starts) {
+        $ffArgs = @('-hide_banner', '-nostats', '-nostdin', '-loglevel', 'info', '-ss', $ss, '-i', $Path, '-map', '0:v:0', '-frames:v', "$Frames",
+                    '-vf', 'idet,metadata=mode=print', '-an', '-sn', '-f', 'null', '-')
+        $lines = & ffmpeg @ffArgs 2>&1 | ForEach-Object { "$_" }
+        $lab = New-Object System.Collections.Generic.List[string]
+        $rep = New-Object System.Collections.Generic.List[string]
+        foreach ($l in $lines) {
+            if ($l -match 'lavfi\.idet\.(single|repeated)\.current_frame=(\w+)') {
+                if ($Matches[1] -eq 'single') { $lab.Add($Matches[2]) } else { $rep.Add($Matches[2]) }
+            }
+        }
+        $n = [Math]::Min($lab.Count, $rep.Count)
+        for ($k = 0; $k -lt $n; $k++) { if ($lab[$k] -eq 'tff') { $tff++ } elseif ($lab[$k] -eq 'bff') { $bff++ } }
+        for ($c = 0; $c + 30 -le $n; $c += 30) {
+            $il = 0; $pr = 0; $ph = @(0, 0, 0, 0, 0)
+            for ($k = 0; $k -lt 30; $k++) {
+                $x = $lab[$c + $k]
+                if ($x -eq 'tff' -or $x -eq 'bff') { $il++ } elseif ($x -eq 'progressive') { $pr++ }
+                if ($rep[$c + $k] -eq 'top' -or $rep[$c + $k] -eq 'bottom') { $ph[$k % 5]++ }
+            }
+            $r = ($ph | Measure-Object -Sum).Sum
+            $top2 = (@($ph | Sort-Object -Descending) | Select-Object -First 2 | Measure-Object -Sum).Sum
+            if ($r -ge 4 -and $top2 -ge 0.8 * $r) { $tele++ }
+            elseif ($il -ge 15 -and $r -le 2) { $video++ }
+            elseif ($pr -ge 15) { $prog++ }
+        }
+    }
+    $ErrorActionPreference = $eap
+    $counted = $tele + $video + $prog
+    $type = 'Progressive'
+    if ($tele + $video -ge 3 -and $tele + $video -ge 0.1 * $counted) { $type = $(if ($video -gt $tele) { 'Interlaced' } else { 'Telecine' }) }
+    [pscustomobject][ordered]@{
+        Type       = $type
+        FieldOrder = $(if ($bff -gt $tff) { 'bff' } else { 'tff' })
+        Detail     = ('idet, {0} samples: {1} telecine, {2} interlaced, {3} progressive runs of 30 frames; fields {4} tff / {5} bff' -f $starts.Count, $tele, $video, $prog, $tff, $bff)
+    }
+}

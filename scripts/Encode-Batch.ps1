@@ -23,6 +23,8 @@
           <name>.audio.log             Add-BluRayAudio's own log (every detail of the audio step)
           <name>.subtitles.log         Convert-Subtitles' own log (tracks, OCR, which track is which)
           <name>.crop.json             CropDetect's result (delete it to redo the crop)
+          <name>.scan.json             progressive, telecined or interlaced (see "Interlaced and
+                                       telecined sources"; edit it to override)
           <name>.results.json          machine-readable variant results
           <name>.final.json            what was kept, and the finishing progress
           <name>.dovi.json             Dolby Vision 7 decision: converted (MEL), baked (FEL), or
@@ -48,6 +50,9 @@
           <name> - baked.mkv           baked Dolby Vision 7 FEL (8.1, video only), until the title
                                        is finished
           <name> - 1080p ref.mkv       near-lossless 1080p SDR reference for a 1080p copy, until it's finished
+          <name> - progressive.mkv     an interlaced or telecined title made progressive (near-lossless,
+                                       video only): what its ladder encodes and is scored against,
+                                       until the title is finished
 
       Dest\_encode-batch_<timestamp>.log                the whole run's log (every folder)
       <each folder with titles>\                         (a season, a movie and its editions)
@@ -205,6 +210,26 @@
     finished, or already converted and in progress, stay 8.1; check the reports for those). And
     when a folder's first Dolby Vision 7 title is baked (an FEL), its later ones are baked without
     a dovi_convert inspect (it's slow). An MEL first, or an FEL later on, changes nothing.
+
+    Interlaced and telecined sources (DVDs, 1080i discs; not checked for UHD, HDR, HEVC or AV1):
+    prep samples the picture with ffmpeg's idet filter (8 points, 300 frames each) and saves the
+    verdict in "<name>.scan.json". Encoded as stored, such a picture keeps two fields woven into
+    every frame, which shows as combing on movement (the encode is marked progressive, so players
+    don't deinterlace it), and VMAF can't see it (the source has the same woven frames). So it's
+    first made progressive, near-losslessly (NVEncC CQP 12, video only) as "<name> -
+    progressive.mkv" in -WorkDir, and the ladder encodes from and is scored against that:
+      - Telecine (film spread over 29.97 interlaced frames, 3:2 pulldown): inverse telecine back
+        to the film's 23.976 frames (--vpp-afs preset=24fps). Nothing is lost, and the encode is
+        smaller (a fifth fewer frames, none combed).
+      - Interlaced (every field its own moment: video cameras, some TV and concert discs):
+        deinterlaced to one frame per field (--vpp-yadif mode=bob): 59.94 or 50 fps.
+    A soft-pulldown DVD (flagged to repeat fields, which most film DVDs are) decodes to whole film
+    frames already and reads as progressive. The audio and subtitles still come from the source:
+    Add-BluRayAudio syncs them across the change of frame rate. To override the verdict, edit
+    Type (Progressive, Telecine, Interlaced) or FieldOrder (tff, bff) in the scan.json, and delete
+    the progressive copy (and the variants) to have them made again. -UseSourceFallback and
+    -UseSourceVideo finish such a title with its untouched source (still interlaced, and marked
+    so: players deinterlace it).
 
 .PARAMETER Ladder
     Rungs for the search, weakest/smallest first. Same keys as -Variants.
@@ -919,6 +944,7 @@ $PrepBody = {
         $isDv81 = ($Cfg.Info.Dv -eq 'P8.1')
         $localCopy = $null
         $baked = $false
+        $progFps = ''
 
         # ---------------------------------------------------------------- local copy
         if ($Cfg.LocalCopy -and $Cfg.Info.Dv -ne 'P7') {
@@ -970,6 +996,100 @@ $PrepBody = {
             }
         }
 
+        # ---------------------------------------------------------------- interlaced / telecined
+        # Encoded as stored, an interlaced or telecined picture keeps its two fields woven into
+        # each frame and shows combing on every movement (players deinterlace only video marked
+        # interlaced, and the encode is marked progressive). So such a title is first made
+        # progressive, once ("<name> - progressive.mkv", video only, near-lossless), and the ladder
+        # encodes from and is scored against that; the audio and subtitles still come from the source.
+        #   Telecine   (film at 23.976 spread over 29.97 interlaced frames, 3:2): inverse telecine
+        #              back to the film frames, 23.976 (NVEncC --vpp-afs preset=24fps)
+        #   Interlaced (every field a moment of its own: video cameras, some TV): deinterlaced to one
+        #              frame per field, 59.94 / 50 (NVEncC --vpp-yadif mode=bob)
+        # The check (Get-ScanType) is cached as "<name>.scan.json": edit its Type (Progressive,
+        # Telecine, Interlaced) or FieldOrder (tff, bff) to override it, and delete the
+        # progressive file to have it made again. UHD, HDR, HEVC and AV1 sources are never interlaced.
+        if ($Cfg.Info.Dv -ne 'P7' -and -not $Cfg.Info.Hdr -and [int]$Cfg.Info.Height -le 1088 -and @('hevc', 'av1') -notcontains [string]$Cfg.Info.Codec) {
+            $scanFile = Join-Path $titleDir "$base.scan.json"
+            $scan = $null
+            if ([IO.File]::Exists($scanFile)) {
+                try { $scan = [IO.File]::ReadAllText($scanFile) | ConvertFrom-Json; Write-Log "Reusing the scan type from $scanFile" } catch { $scan = $null }
+            }
+            if (-not $scan) {
+                Step 'checking for interlacing'
+                $scan = Get-ScanType -Path $workSrc -Duration ([double]$Cfg.Info.Duration)
+                [IO.File]::WriteAllText($scanFile, ($scan | ConvertTo-Json -Compress), $script:Utf8)
+            }
+            $scanType = [string]$scan.Type
+            $fieldOrder = [string]$scan.FieldOrder
+            if (@('Progressive', 'Telecine', 'Interlaced') -notcontains $scanType) { return (Done 'Failed' "$scanFile has Type '$scanType'; it must be Progressive, Telecine or Interlaced.") }
+            if (@('tff', 'bff') -notcontains $fieldOrder) { return (Done 'Failed' "$scanFile has FieldOrder '$fieldOrder'; it must be tff or bff.") }
+            Write-Log ("Scan type: {0}{1} ({2})" -f $scanType, $(if ($scanType -ne 'Progressive') { ", $fieldOrder first" } else { '' }), $(if ($scan.PSObject.Properties['Detail']) { $scan.Detail } else { 'set by hand' }))
+            if ($scanType -ne 'Progressive') {
+                [void][IO.Directory]::CreateDirectory($workDir)
+                $progFile = Get-WorkFile ' - progressive.mkv'
+                if ([IO.File]::Exists($progFile)) {
+                    Write-Log "Reusing the progressive copy $progFile"
+                } else {
+                    $srcGB = [Math]::Round((New-Object IO.FileInfo $workSrc).Length / 1GB, 1)
+                    $free = Get-FreeGB $workDir
+                    # Near-lossless is bigger than a disc's stream: allow about 3 times the source.
+                    if ($free - 3 * $srcGB -lt 10) { return (Done 'Failed' ("not enough space to make the progressive copy (about {0} GB needed, {1} GB free in {2})." -f (3 * $srcGB), $free, $workDir)) }
+                    $partial = Join-Path $workDir "$base - progressive.partial.mkv"
+                    if ([IO.File]::Exists($partial)) { Remove-Item -LiteralPath $partial -Force }
+                    $filter = $(if ($scanType -eq 'Telecine') { @('--vpp-afs', 'preset=24fps') } else { @('--vpp-yadif', 'mode=bob') })
+                    $dec = $(if ($Cfg.PSObject.Properties['Decoder'] -and $Cfg.Decoder) { [string]$Cfg.Decoder } else { 'avsw' })
+                    $a = @("--$dec", '--device', '0', '-i', $workSrc, '--interlace', $fieldOrder) + $filter
+                    $a += @('--video-metadata', 'clear', '--metadata', 'clear', '--chapter-copy', '-c', 'hevc', '--profile', 'main10', '--output-depth', '10',
+                            '--cqp', '12', '--preset', 'P7', '--colormatrix', 'auto', '--transfer', 'auto', '--colorprim', 'auto', '--chromaloc', 'auto', '--colorrange', 'auto',
+                            '--avsync', 'cfr', '-o', $partial)
+                    Step $(if ($scanType -eq 'Telecine') { 'inverse telecine' } else { 'deinterlacing' })
+                    Write-Log ("Making the progressive copy ({0}): {1}" -f $(if ($scanType -eq 'Telecine') { 'inverse telecine to the film frames' } else { 'deinterlaced, one frame per field' }), $progFile)
+                    $p0 = Get-Date
+                    $r = Invoke-Logged -Exe ([string]$Cfg.NVEncC) -ArgList $a -TempDir $tmp -StatusBase $status
+                    if ($r.ExitCode -ne 0 -or -not [IO.File]::Exists($partial) -or (Get-Item -LiteralPath $partial).Length -eq 0) {
+                        return (Done 'Failed' "NVEncC failed making the progressive copy (exit $($r.ExitCode)).")
+                    }
+                    Move-Item -LiteralPath $partial -Destination $progFile -Force -ErrorAction Stop
+                    # Measured again below (an earlier copy's, e.g. before scan.json was edited, no longer applies).
+                    foreach ($k in 'Fps', 'StartOffsetFrames') { [void]$scan.PSObject.Properties.Remove($k) }
+                    Write-Log ("Progressive copy made in {0}: {1} GB" -f [TimeSpan]::FromSeconds([int]((Get-Date) - $p0).TotalSeconds), [Math]::Round((New-Object IO.FileInfo $progFile).Length / 1GB, 1))
+                }
+                # Its frame rate, for compare_encode (which takes the rate as given) and the audio
+                # step: its frame count over its length, snapped to a standard rate (NVEncC's MKVs
+                # label 23.976 as 24). Measured once (it reads the whole file) and saved in scan.json.
+                if (-not ($scan.PSObject.Properties['Fps'] -and [string]$scan.Fps -match '^\d+/\d+$')) {
+                    Step 'measuring the progressive copy'
+                    $pj = $null
+                    try { $pj = (& ffprobe -v error -select_streams v:0 -count_packets -show_entries 'stream=nb_read_packets:format=duration' -of json $progFile 2>$null) -join "`n" | ConvertFrom-Json } catch { }
+                    $pn = 0.0; $pd = 0.0
+                    if ($pj) {
+                        [void][double]::TryParse([string]@($pj.streams)[0].nb_read_packets, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$pn)
+                        [void][double]::TryParse([string]$pj.format.duration, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$pd)
+                    }
+                    if ($pn -le 0 -or $pd -le 0) { return (Done 'Failed' "couldn't count the progressive copy's frames ($progFile); delete it to have it made again.") }
+                    $rate = $pn / $pd
+                    $fps = '{0}/1000' -f [int][Math]::Round($rate * 1000)
+                    foreach ($std in '24000/1001', '24/1', '25/1', '30000/1001', '30/1', '50/1', '60000/1001', '60/1') {
+                        $sp = $std.Split('/'); if ([Math]::Abs($rate / ([double]$sp[0] / [double]$sp[1]) - 1) -lt 0.002) { $fps = $std; break }
+                    }
+                    $scan | Add-Member -NotePropertyName Fps -NotePropertyValue $fps -Force
+                    # Undecodable leading frames (see "Starts mid-sequence" above) aren't in the
+                    # progressive copy either, so compare_encode can't see them: the audio step is
+                    # told how many of its frames they make (the finish reads it from scan.json).
+                    if ($lead.Frames -gt 0) {
+                        $offset = [int][Math]::Round($lead.Seconds * $rate)
+                        $scan | Add-Member -NotePropertyName StartOffsetFrames -NotePropertyValue $offset -Force
+                        Write-Log "  The source's $($lead.Frames) undecodable leading frame(s) are $offset of the progressive copy's: added to where the encode starts, for the audio."
+                    }
+                    [IO.File]::WriteAllText($scanFile, ($scan | ConvertTo-Json -Compress), $script:Utf8)
+                }
+                Write-Log "  Progressive copy: $($scan.Fps) fps"
+                $progFps = [string]$scan.Fps
+                $workSrc = $progFile
+            }
+        }
+
         # ---------------------------------------------------------------- crop
         # Cached per title so a rerun doesn't rescan the whole film. Delete <name>.crop.json to redo.
         $cropFile = Join-Path $titleDir "$base.crop.json"
@@ -994,6 +1114,8 @@ $PrepBody = {
         Write-Log ("Crop: {0}x{1} (L{2} T{3} R{4} B{5}) from {6}x{7}, {8}" -f $crop.Width, $crop.Height, $crop.Left, $crop.Top, $crop.Right, $crop.Bottom, $crop.SourceWidth, $crop.SourceHeight,
             $(if ($crop.PSObject.Properties['Mode'] -and $crop.Mode) { "$($crop.Mode) crop" } else { 'crop from an older CropDetect (delete the crop.json to redo it)' }))
         $ready = Done 'Ready' '' $workSrc $isDv81 $crop $localCopy
+        # A progressive copy's frame rate (compare_encode is told it instead of the source's).
+        if ($progFps) { $ready | Add-Member -NotePropertyName Fps -NotePropertyValue $progFps }
         if ($Cfg.Info.Dv -eq 'P7' -and $doviNote) { $ready | Add-Member -NotePropertyName DoviNote -NotePropertyValue $doviNote }
         # A baked title is encoded with the baked file's own HDR10 values (MaxCLL from the RPU).
         if ($baked) {
@@ -1075,8 +1197,10 @@ $VmafBody = {
             $srcW = ConvertTo-WslPath $workSrc $wsl.MountRoot
             $encW = ConvertTo-WslPath $final $wsl.MountRoot
             $workW = "/tmp/encode-batch_$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+            # The reference's frame rate: the source's, or a progressive copy's (prep measured it).
+            $vmafFps = $(if ($Cfg.PSObject.Properties['Fps'] -and $Cfg.Fps) { [string]$Cfg.Fps } else { [string]$Cfg.Info.Fps })
             $body = "cd /tmp && WORK={0} REF_CROP={1} FPS={2} {3} --full {4} {5}; rc=`$?; rm -rf {0}; exit `$rc" -f `
-                (ConvertTo-BashQuoted $workW), (ConvertTo-BashQuoted $refCrop), (ConvertTo-BashQuoted $Cfg.Info.Fps),
+                (ConvertTo-BashQuoted $workW), (ConvertTo-BashQuoted $vmafFps),
                 $wsl.CompareEncodeCmd, (ConvertTo-BashQuoted $srcW), (ConvertTo-BashQuoted $encW)
             $r = Invoke-Wsl -Wsl $wsl -TempDir $tmp -NeedPaths @($srcW, $encW) -StatusBase $status -Body $body
             $lines = $r.Lines
@@ -1088,7 +1212,7 @@ $VmafBody = {
         $srcGB = 0.0
         if ($Cfg.SizeRef) {
             $srcGB = Get-SourceVideoGB $Cfg.SizeRef $Cfg.SizeCache $wsl $tmp
-            if ($srcGB -le 0) { Write-Log "WARNING: couldn't measure the original's video stream ($($Cfg.SizeRef)); % of source is against the 8.1 copy VMAF compares with, which can be far off." }
+            if ($srcGB -le 0) { Write-Log "WARNING: couldn't measure the original's video stream ($($Cfg.SizeRef)); % of source is against the copy VMAF compares with (8.1 or progressive), which can be far off." }
         }
         $vm = Read-VmafResult $lines $srcGB
         if ($srcGB -gt 0 -and $null -ne $vm.RefGB) {
@@ -1234,7 +1358,16 @@ $FinalizeBody = {
             if (-not ($doc.PSObject.Properties['FromSource'] -and $doc.FromSource) -and -not $Cfg.IsDerived) {
                 $wrow = @($doc.Variants | Where-Object { $_ -and $_.Name -eq $doc.Variant } | Select-Object -First 1)
                 if ($wrow.Count -and $wrow[0].PSObject.Properties['StartFrame'] -and $null -ne $wrow[0].StartFrame -and [int]$wrow[0].StartFrame -ge 0) {
-                    $startArgs = @('-SourceStartFrames', "$([int]$wrow[0].StartFrame)")
+                    $sf = [int]$wrow[0].StartFrame
+                    # Encoded from a progressive copy (interlaced / telecined source): that measured
+                    # where the encode starts in the copy, which itself starts after the source's
+                    # undecodable leading frames, if any (prep saved how many of its frames they make).
+                    $scanFile = Join-Path $titleDir "$base.scan.json"
+                    if ([IO.File]::Exists($scanFile)) {
+                        $sj = $null; try { $sj = [IO.File]::ReadAllText($scanFile) | ConvertFrom-Json } catch { }
+                        if ($sj -and [string]$sj.Type -ne 'Progressive' -and $sj.PSObject.Properties['StartOffsetFrames']) { $sf += [int]$sj.StartOffsetFrames }
+                    }
+                    $startArgs = @('-SourceStartFrames', "$sf")
                 }
             }
             # -Plumbing: its details go to <name>.audio.log, and it reports back one line of JSON
@@ -1634,7 +1767,7 @@ if ([IO.File]::Exists($srcPath)) {
         $_.Extension -eq '.mkv' -and
         -not $_.FullName.StartsWith($dstRoot + $sep, [StringComparison]::OrdinalIgnoreCase) -and
         -not $_.FullName.StartsWith($workRoot + $sep, [StringComparison]::OrdinalIgnoreCase) -and
-        $_.Name -notmatch ' - p7 source\.mkv$| - p8\.1\.mkv$| - baked\.mkv$| - source\.mkv$|\.partial\.mkv$'
+        $_.Name -notmatch ' - p7 source\.mkv$| - p8\.1\.mkv$| - baked\.mkv$| - source\.mkv$| - progressive\.mkv$|\.partial\.mkv$'
     } | Sort-Object FullName)
 }
 Write-Log "Found $($files.Count) .mkv file(s)." 'Cyan'
@@ -1750,13 +1883,23 @@ function New-Row($spec, [string]$file) {
     }
 }
 
-# A Dolby Vision 7 title's original video stream size (GB of 10^9 bytes), to measure its encodes
-# against (see Get-SourceVideoGB); 0 for every other title, measured against compare_encode's
-# original. Cached in "<name>.source-size.json".
+# Whether a title is encoded from a progressive copy (an interlaced or telecined source; prep's
+# "<name>.scan.json" says so).
+function Test-ProgressiveCopy($t) {
+    if ($t.IsDerived) { return $false }
+    $sf = Join-Path $t.TitleDir "$($t.Base).scan.json"
+    if (-not [IO.File]::Exists($sf)) { return $false }
+    try { return (@('Telecine', 'Interlaced') -contains [string]([IO.File]::ReadAllText($sf) | ConvertFrom-Json).Type) } catch { return $false }
+}
+
+# The original's video stream size (GB of 10^9 bytes, see Get-SourceVideoGB), to measure the
+# encodes against when VMAF's reference isn't the original: a Dolby Vision 7 title's 8.1 copy, or
+# an interlaced / telecined title's progressive copy (near-lossless, far bigger). 0 for every
+# other title, measured against compare_encode's original. Cached in "<name>.source-size.json".
 function Get-TitleSourceGB($t) {
     if ($t.IsDerived) { return 0.0 }
     if (-not $t.Info) { try { $t.Info = Get-SourceInfo $t.File } catch { return 0.0 } }
-    if ($t.Info.Dv -ne 'P7') { return 0.0 }
+    if ($t.Info.Dv -ne 'P7' -and -not (Test-ProgressiveCopy $t)) { return 0.0 }
     Get-SourceVideoGB $t.File (Join-Path $t.TitleDir "$($t.Base).source-size.json") $wsl $tempDir
 }
 
@@ -2249,14 +2392,14 @@ function Get-ParentP7Copy($t) {
     ''
 }
 
-# A Dolby Vision 7 title's converted or baked copy (and its p7 copy), or a 1080p copy's SDR
-# reference: deleted once the title is finished.
+# A Dolby Vision 7 title's converted or baked copy (and its p7 copy), an interlaced or telecined
+# title's progressive copy, or a 1080p copy's SDR reference: deleted once the title is finished.
 function Get-DoviWorkFiles($t) {
     if ($t.IsDerived) {
         $ref = if ($t.Prep) { [string]$t.Prep.WorkSrc } else { Join-Path $t.WorkDir "$($t.ParentBase) - 1080p ref.mkv" }
         return @(@($ref, (Get-ParentP7Copy $t)) | Where-Object { $_ -and [IO.File]::Exists($_) })
     }
-    @(' - p8.1.mkv', ' - baked.mkv', ' - p7 source.mkv' | ForEach-Object { Get-WorkFile $t $_ } | Where-Object { [IO.File]::Exists($_) })
+    @(' - p8.1.mkv', ' - baked.mkv', ' - p7 source.mkv', ' - progressive.mkv' | ForEach-Object { Get-WorkFile $t $_ } | Where-Object { [IO.File]::Exists($_) })
 }
 
 # A title kept as Dolby Vision 7: its untouched local copy gets the audio and becomes
@@ -2385,7 +2528,7 @@ function Start-Prep($t) {
         SourceFile = $t.File; BaseName = $t.Base; TitleDir = $t.TitleDir; LogPath = $t.LogPath
         StatusFile = $prepStatusFile; TempDir = $tempDir; Info = $t.Info; Wsl = $wsl
         CropDetect = $CropDetect; CropMode = $CropMode; MinFreeDoviGB = $MinFreeDoviGB; LocalCopy = [bool]$LocalCopy; WorkDir = $t.WorkDir
-        NVEncC = $NVEncC; Derived = [bool]$t.IsDerived; ParentBase = $t.ParentBase; CropHw = [bool]($t.IsDerived -and $t.CropHw); RefSources = @($t.RefSources); SourcePeak = $t.SourcePeak
+        NVEncC = $NVEncC; Decoder = $Decoder; Derived = [bool]$t.IsDerived; ParentBase = $t.ParentBase; CropHw = [bool]($t.IsDerived -and $t.CropHw); RefSources = @($t.RefSources); SourcePeak = $t.SourcePeak
         ConvertDoVi = $ConvertDolbyVision; DoviTool = $DoviTool; VsPipe = $VsPipe; BakeThreads = $BakeThreads
     }
     $job = Start-Job -ScriptBlock $PrepWorker -ArgumentList ($cfg | ConvertTo-Json -Depth 6 -Compress)
@@ -2426,7 +2569,8 @@ function Start-Variant($t, $task, [int]$slot, [string]$kind) {
         BaseName = $t.Base; TitleDir = $t.TitleDir; LogPath = $t.LogPath; StatusFile = $statusFile; TempDir = $tempDir
         Info = $(if ($t.Prep.PSObject.Properties['EncodeInfo'] -and $t.Prep.EncodeInfo) { $t.Prep.EncodeInfo } else { $t.Info })
         WorkSrc = $t.Prep.WorkSrc; IsDv81 = $t.Prep.IsDv81; Crop = $t.Prep.Crop
-        SizeRef = $(if (-not $t.IsDerived -and $t.Info -and $t.Info.Dv -eq 'P7') { [string]$t.File } else { '' })
+        Fps = $(if ($t.Prep.PSObject.Properties['Fps'] -and $t.Prep.Fps) { [string]$t.Prep.Fps } else { '' })
+        SizeRef = $(if (-not $t.IsDerived -and (($t.Info -and $t.Info.Dv -eq 'P7') -or (Test-ProgressiveCopy $t))) { [string]$t.File } else { '' })
         SizeCache = (Join-Path $t.TitleDir "$($t.Base).source-size.json")
         Variant = $task.Spec; Index = $task.Index; Count = @($t.Tasks).Count; Label = (Get-TaskLabel $t $task)
         Decoder = $Decoder; NVEncC = $NVEncC; Wsl = $wsl; SkipVmaf = [bool]$SkipVmaf; EncodeVideo = $EncodeVideo
