@@ -539,6 +539,17 @@ function Get-FrameSeconds($VideoStream) {
     return 0.0
 }
 
+# Seconds per counted frame: Frames over Seconds (a video stream's count and length), snapped to
+# a standard rate (field rates included) when within 0.2% of one. 0 if either is missing.
+function Get-CountedFrameSeconds([double]$Frames, [double]$Seconds) {
+    if ($Frames -le 0 -or $Seconds -le 0) { return 0.0 }
+    $rate = $Frames / $Seconds
+    foreach ($std in @((24000 / 1001), 24, 25, (30000 / 1001), 30, 48, 50, (60000 / 1001), 60)) {
+        if ([Math]::Abs($rate / $std - 1) -lt 0.002) { return 1 / $std }
+    }
+    return 1 / $rate
+}
+
 function Test-DolbyVision($VideoStream) {
     $sideData = @(Get-Field $VideoStream 'side_data_list')
     return [bool](@($sideData | Where-Object { (Get-Field $_ 'side_data_type') -like 'DOVI*' }).Count)
@@ -991,29 +1002,25 @@ function Invoke-AudioRebuild([string]$SourceFile, [string]$DestFile) {
         $frameSecs = Get-FrameSeconds $srcVideo[0]
         # Counted at different rates: e.g. an interlaced source stored as separate fields counts
         # 59.94 fields a second where the decoder has 29.97 frames, or the encode was made from a
-        # progressive copy of an interlaced / telecined source (Encode-Batch): 23.976 film frames
-        # from 29.97 telecined ones, or 59.94 from 29.97 deinterlaced. Then the source's count is
-        # put in the encode's frames, and frames below are the encode's (as compare_encode measured
-        # -SourceStartFrames). The encode's rate is its count over its length, snapped to a
-        # standard rate (NVEncC's MKVs label 23.976 as 24).
-        $destFrameSecs = 0.0
-        if ($destFrames -gt 0 -and $vLen -gt 0) {
-            $rate = $destFrames / $vLen
-            $destFrameSecs = 1 / $rate
-            foreach ($std in @((24000 / 1001), 24, 25, (30000 / 1001), 30, 50, (60000 / 1001), 60)) {
-                if ([Math]::Abs($rate / $std - 1) -lt 0.002) { $destFrameSecs = 1 / $std; break }
-            }
-        }
+        # progressive copy (Encode-Batch, for an interlaced / telecined / pulled-down source):
+        # 23.976 film frames from 29.97, or 59.94 from 29.97 deinterlaced. Then the source's count
+        # is put in the encode's frames, and frames below are the encode's (as compare_encode
+        # measured -SourceStartFrames). Each rate is its own count over its own video length,
+        # snapped to a standard rate: labels can't be trusted for this (a field-coded source says
+        # 29.97 but counts fields; NVEncC's MKVs label 23.976 as 24).
+        $destFrameSecs = Get-CountedFrameSeconds $destFrames $vLen
         if ($destFrameSecs -le 0) { $destFrameSecs = Get-FrameSeconds $destVideo[0] }
+        $srcCountSecs = Get-CountedFrameSeconds $srcFrames $sLen
+        if ($srcCountSecs -le 0) { $srcCountSecs = $frameSecs }
         $conv = 0
-        if ($srcFrames -gt 0 -and $frameSecs -gt 0 -and $destFrameSecs -gt 0 -and [Math]::Abs($frameSecs / $destFrameSecs - 1) -gt 0.01) {
-            $conv = [int64][Math]::Round($srcFrames * $frameSecs / $destFrameSecs)
+        if ($srcFrames -gt 0 -and $srcCountSecs -gt 0 -and $destFrameSecs -gt 0 -and [Math]::Abs($srcCountSecs / $destFrameSecs - 1) -gt 0.01) {
+            $conv = [int64][Math]::Round($srcFrames * $srcCountSecs / $destFrameSecs)
         }
         # Only when that's what makes the counts agree: a soft-pulldown DVD is labelled 29.97 but
         # its count is already its real 23.976 frames, like the encode's.
         if ($conv -gt 0 -and $destFrames -gt 0 -and [Math]::Abs($srcFrames - $destFrames) -gt 240 -and [Math]::Abs($conv - $destFrames) -le 240) {
-            Write-Host ("Frames: the source counts {0} at {1:N3} fps, the encode {2} at {3:N3} fps (fields vs frames, or a deinterlaced / inverse-telecined encode): comparing as {4} of the encode's frames" -f
-                $srcFrames, (1 / $frameSecs), $destFrames, (1 / $destFrameSecs), $conv)
+            Write-Host ("Frames: the source counts {0} at {1:N3} a second, the encode {2} at {3:N3} (fields vs frames, or a progressive copy's encode): comparing as {4} of the encode's frames" -f
+                $srcFrames, (1 / $srcCountSecs), $destFrames, (1 / $destFrameSecs), $conv)
             # Converted counts are only good to a frame or two (rounding, a field left over).
             if ([Math]::Abs($conv - $destFrames) -le 2) { $conv = $destFrames }
             $srcFrames = $conv; $frameSecs = $destFrameSecs
